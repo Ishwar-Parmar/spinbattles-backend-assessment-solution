@@ -1,5 +1,6 @@
 use crate::errors::AppError;
-use solana_sdk::{pubkey::Pubkey, signature::Signature};
+use serde::Deserialize;
+use solana_sdk::{pubkey, pubkey::Pubkey, signature::Signature};
 use std::str::FromStr;
 
 /// Wallet Service
@@ -67,15 +68,110 @@ pub fn is_valid_pubkey(address: &str) -> bool {
 ///
 /// Returns `(lamports_string, ui_string)` e.g. ("1500000000000", "1500.00 SBR")
 pub async fn get_token_balance(address: &str) -> Result<(String, String), AppError> {
-    let rpc_url = std::env::var("SOLANA_RPC_URL").ok();
-    let mint = std::env::var("SBR_TOKEN_MINT").ok();
+    // Empty value (e.g. `SBR_TOKEN_MINT=` in .env.example) is treated as unset.
+    let rpc_url = std::env::var("SOLANA_RPC_URL").ok().filter(|str1| !str1.is_empty());
+    let mint_token = std::env::var("SBR_TOKEN_MINT").ok().filter(|str2| !str2.is_empty());
 
-    if rpc_url.is_some() && mint.is_some() {
-        // RPC integration is optional for this assessment project, so we keep a
-        // deterministic fallback until a networked token-balance path is required.
-        tracing::warn!("Real on-chain balance query not yet implemented — falling back to mock");
+    if let (Some(rpc_url), Some(mint)) = (rpc_url, mint_token) {
+        match query_onchain_balance(&rpc_url, address, &mint).await {
+            Ok(Some(balance)) => return Ok(balance),
+            // New wallet with no token account yet fall to mock.
+            Ok(None) => tracing::info!("No token account for {}, using mock balance", address),
+            // RPC trouble shouldn't fail the endpoint; degrade to mock.
+            Err(e) => tracing::warn!("On-chain balance lookup failed ({:?}), using mock", e),
+        }
     }
 
     tracing::debug!("Using mock balance for: {}", address);
     Ok(crate::mock_data::get_mock_balance(address))
+}
+
+// SPL Token and Associated Token Account program IDs (parsed at compile time).
+const SPL_TOKEN_PROGRAM_ID: Pubkey = pubkey!("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA");
+const ASSOCIATED_TOKEN_PROGRAM_ID: Pubkey = pubkey!("ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL");
+
+/// Get the actual SBR balance: find the wallet's associated token account and check it using the `getTokenAccountBalance` RPC.
+/// Ok(None) means the account doesn't exist yet.
+async fn query_onchain_balance(
+    rpc_url: &str,
+    wallet: &str,
+    mint: &str,
+) -> Result<Option<(String, String)>, AppError> {
+    let wallet_pubkey = Pubkey::from_str(wallet)
+        .map_err(|_| AppError::BadRequest("Invalid wallet public key".into()))?;
+    let mint_pubkey = Pubkey::from_str(mint)
+        .map_err(|_| AppError::Internal(anyhow::anyhow!("SBR_TOKEN_MINT is not a valid pubkey")))?;
+
+    // ATA = PDA of [wallet, token_program, mint] under the ATA program.
+    let (ata, _) = Pubkey::find_program_address(
+        &[
+            wallet_pubkey.as_ref(),
+            SPL_TOKEN_PROGRAM_ID.as_ref(),
+            mint_pubkey.as_ref(),
+        ],
+        &ASSOCIATED_TOKEN_PROGRAM_ID,
+    );
+
+    let request = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "getTokenAccountBalance",
+        "params": [ata.to_string()],
+    });
+
+    let response = crate::http_client::shared()
+        .post(rpc_url)
+        .json(&request)
+        .send()
+        .await
+        .map_err(|e| AppError::Internal(anyhow::anyhow!("RPC request failed: {}", e)))?;
+
+    if !response.status().is_success() {
+        return Err(AppError::Internal(anyhow::anyhow!(
+            "RPC returned HTTP {}",
+            response.status()
+        )));
+    }
+
+    let rpc: RpcResponse = response
+        .json()
+        .await
+        .map_err(|e| AppError::Internal(anyhow::anyhow!("Invalid RPC response: {}", e)))?;
+
+    if let Some(err) = rpc.error {
+        // Missing token account just means "no balance", which is expected. But any
+        // other RPC error (bad mint, rate limit, wrong node config) is a real
+        // problem, so surface it rather than letting a mock balance hide it.
+        if err.message.contains("could not find account") {
+            return Ok(None);
+        }
+        return Err(AppError::Internal(anyhow::anyhow!("RPC error: {}", err.message)));
+    }
+
+    Ok(rpc
+        .result
+        .map(|r| (r.value.amount, format!("{} SBR", r.value.ui_amount_string))))
+}
+
+#[derive(Deserialize)]
+struct RpcResponse {
+    result: Option<RpcResult>,
+    error: Option<RpcError>,
+}
+
+#[derive(Deserialize)]
+struct RpcResult {
+    value: TokenAmount,
+}
+
+#[derive(Deserialize)]
+struct TokenAmount {
+    amount: String,
+    #[serde(rename = "uiAmountString")]
+    ui_amount_string: String,
+}
+
+#[derive(Deserialize)]
+struct RpcError {
+    message: String,
 }

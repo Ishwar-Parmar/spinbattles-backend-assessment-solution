@@ -40,6 +40,19 @@ fn game_server_url() -> String {
     std::env::var("GAME_SERVER_URL").unwrap_or_else(|_| "http://localhost:8081".to_string())
 }
 
+/// Map transport error to `GameServerUnavailable`.
+/// Logs whether it failed due to timeout, connection refused or some other reason.
+fn map_transport_error(url: &str, err: reqwest::Error) -> AppError {
+    if err.is_timeout() {
+        tracing::error!("Game server request to {} timed out: {}", url, err);
+    } else if err.is_connect() {
+        tracing::error!("Cannot connect to game server at {}: {}", url, err);
+    } else {
+        tracing::error!("Game server request to {} failed: {}", url, err);
+    }
+    AppError::GameServerUnavailable
+}
+
 /// Fetch all pending won battles for a player from the game server.
 ///
 /// Returns an error if the game server is unreachable — the backend cannot
@@ -47,10 +60,11 @@ fn game_server_url() -> String {
 pub async fn get_pending_battles(address: &str) -> Result<Vec<PendingBattle>, AppError> {
     let url = format!("{}/battles/{}", game_server_url(), address);
 
-    let response = reqwest::get(&url).await.map_err(|e| {
-        tracing::error!("Game server unreachable at {}: {}", url, e);
-        AppError::GameServerUnavailable
-    })?;
+    let response = crate::http_client::shared()
+        .get(&url)
+        .send()
+        .await
+        .map_err(|e| map_transport_error(&url, e))?;
 
     if !response.status().is_success() {
         tracing::error!("Game server returned {} for {}", response.status(), url);
@@ -84,10 +98,16 @@ pub async fn get_pending_battles(address: &str) -> Result<Vec<PendingBattle>, Ap
 pub async fn verify_battle(battle_id: &str) -> Result<VerifyResponse, AppError> {
     let url = format!("{}/battles/{}/verify", game_server_url(), battle_id);
 
-    let response = reqwest::get(&url).await.map_err(|e| {
-        tracing::error!("Game server unreachable at {}: {}", url, e);
-        AppError::GameServerUnavailable
-    })?;
+    let response = crate::http_client::shared()
+        .get(&url)
+        .send()
+        .await
+        .map_err(|e| map_transport_error(&url, e))?;
+
+    if !response.status().is_success() {
+        tracing::error!("Game server returned {} for {}", response.status(), url);
+        return Err(AppError::GameServerUnavailable);
+    }
 
     let body: VerifyResponse = response.json().await.map_err(|e| {
         tracing::error!("Failed to parse game server verify response: {}", e);

@@ -7,6 +7,7 @@ use tower_http::cors::CorsLayer;
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
 mod errors;
+mod http_client;
 mod mock_data;
 mod models;
 mod routes;
