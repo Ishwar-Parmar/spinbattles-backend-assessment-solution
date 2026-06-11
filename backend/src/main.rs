@@ -4,6 +4,7 @@ use axum::{
 };
 use std::sync::Arc;
 use tower_http::cors::CorsLayer;
+use tower_http::trace::TraceLayer;
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
 mod errors;
@@ -44,6 +45,9 @@ async fn main() {
         .route("/api/rewards/pending/:address", get(routes::rewards::get_pending))
         .route("/api/rewards/:address/history", get(routes::rewards::get_history))
         .layer(CorsLayer::permissive())
+        // Traces every HTTP request (method, path, status, latency).
+        // Uses the `tower_http=debug` directive already present in the log filter.
+        .layer(TraceLayer::new_for_http())
         .with_state(state);
 
     let port = std::env::var("PORT").unwrap_or_else(|_| "8080".to_string());
